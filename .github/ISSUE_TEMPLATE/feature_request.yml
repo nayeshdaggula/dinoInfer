@@ -1,0 +1,16 @@
+name: Feature or model request
+description: Ask for a new model architecture, platform, or capability.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What you would like
+      description: For a model, link it on huggingface.co. For a platform, say which device.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why
+      description: What it would let you do that you can't today.

@@ -1,0 +1,42 @@
+[package]
+name = "dino"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Small from-scratch inference engine for LLMs, Whisper and Krea image generation on edge devices: CPU first, own quantizer, optional CUDA"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/nayeshdaggula/dinoInfer"
+homepage = "https://github.com/nayeshdaggula/dinoInfer"
+readme = "README.md"
+keywords = ["llm", "inference", "quantization", "whisper", "cuda"]
+categories = ["science", "command-line-utilities"]
+
+[lib]
+name = "dino"
+# rlib for Rust, staticlib and cdylib for apps written in other languages.
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+memmap2 = "0.9.12"
+minijinja = "3.1.0"
+minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }
+serde = { version = "1.0.229", features = ["derive"] }
+# preserve_order: tools and arguments reach a chat template in the order the
+# app sent them, as they do in Python; a model sees the same prompt either way.
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+# Pure-Rust build: the default features pull in C (onig) and C++ (esaxx),
+# which complicates cross-compiling for phones and static linking.
+tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
+
+# NVIDIA GPUs on Linux and Windows: the driver, cuBLAS and the runtime
+# compiler are found when the program starts (dynamic loading), so the binary
+# needs no CUDA to build or to run; it uses the GPU only where one is found.
+# Phones and Apple devices do not pull this in.
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "cublas", "nvrtc", "dynamic-loading", "cuda-version-from-build-system", "fallback-latest"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-foundation = "0.3.2"
+objc2-metal = "0.3.2"

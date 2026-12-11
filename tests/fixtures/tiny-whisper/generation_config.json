@@ -1,0 +1,25 @@
+{
+ "decoder_start_token_id": 120,
+ "is_multilingual": true,
+ "lang_to_id": {
+  "<|en|>": 121,
+  "<|de|>": 122
+ },
+ "task_to_id": {
+  "transcribe": 123,
+  "translate": 124
+ },
+ "no_timestamps_token_id": 127,
+ "max_length": 32,
+ "begin_suppress_tokens": [
+  14
+ ],
+ "suppress_tokens": [
+  60,
+  1,
+  2
+ ],
+ "bos_token_id": 52,
+ "eos_token_id": 52,
+ "pad_token_id": 52
+}

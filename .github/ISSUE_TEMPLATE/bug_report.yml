@@ -1,0 +1,38 @@
+name: Bug report
+description: Something crashes, gives wrong output, or is much slower than expected.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, and what you got instead.
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command and output
+      description: The exact `dino` command and its full output. Run with `RUST_BACKTRACE=1` for crashes.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: Hugging Face name and weight format, e.g. `HuggingFaceTB/SmolLM2-1.7B-Instruct`, `--weights q4`.
+  - type: input
+    id: version
+    attributes:
+      label: dino version or commit
+      description: Output of `git rev-parse --short HEAD`, or the release you downloaded.
+    validations:
+      required: true
+  - type: textarea
+    id: system
+    attributes:
+      label: System
+      description: OS, CPU (and core count), RAM, GPU and driver if any.
+    validations:
+      required: true
