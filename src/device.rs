@@ -126,7 +126,12 @@ pub fn describe() -> String {
 pub fn matmul(w: Weights, n_in: usize, n_out: usize, x: &[f32], y: &mut [f32], keep: bool) -> bool {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     return cuda::matmul(w, n_in, n_out, x, y, keep);
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = keep; // weights are read where they are mapped
+        metal::matmul(w, n_in, n_out, x, y)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         let _ = (w, n_in, n_out, x, y, keep);
         false
