@@ -119,6 +119,71 @@ kernel void mv_q4r(device const uchar* q [[buffer(0)]], device const uchar* s [[
     }
 }
 
+// Many input rows (a chunk of prompt) against 4-bit weights, on the GPU's
+// matrix units. One threadgroup (4 simdgroups) makes a 64-row x 32-input
+// tile of the output: each step turns one block of 32 weights per row into
+// f32 in threadgroup memory, loads the matching 32 values of each input, and
+// multiplies 8x8 pieces with simdgroup_matrix. y is `[n, n_out]`.
+kernel void mm_q4(device const uchar* q [[buffer(0)]], device const uchar* s [[buffer(1)]],
+                  device const float* x [[buffer(2)]], device float* y [[buffer(3)]],
+                  device const float* col [[buffer(4)]], constant uint* dims [[buffer(5)]],
+                  uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+                  uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint n_in = dims[0], n_out = dims[1], has_col = dims[2], n = dims[3];
+    threadgroup float sa[64 * 32];
+    threadgroup float sb[32 * 32];
+    uint row0 = tg.x * 64, tok0 = tg.y * 32;
+    uint nb = n_in / 32;
+    simdgroup_float8x8 acc[2][4];
+    for (uint i = 0; i < 2; i++) for (uint j = 0; j < 4; j++) acc[i][j] = simdgroup_float8x8(0.0f);
+    // Weight loading: thread t takes row t / 2, half t % 2 of the block.
+    uint ar = t / 2, ah = t % 2;
+    // Input loading: thread t takes input t / 4, values (t % 4) * 8 .. + 8.
+    uint bt = t / 4, bk = (t % 4) * 8;
+    for (uint b = 0; b < nb; b++) {
+        uint row = row0 + ar;
+        if (row < n_out) {
+            ulong blk = (ulong)row * nb + b;
+            uint4 qw = *(device const uint4*)(q + blk * 16);
+            uint h = uint(*(device const ushort*)(s + blk * 2));
+            float scale = exp2(float(h & 1023) / 32.0f - 26.0f);
+            float zero = float(h >> 10) * 0.25f;
+            for (uint w = 0; w < 4; w++) {
+                uint word = qw[w];
+                for (uint j = 0; j < 4; j++) {
+                    uint byte = (word >> (8 * j)) & 255u;
+                    float level = float(ah == 0 ? (byte & 15u) : (byte >> 4));
+                    sa[ar * 32 + ah * 16 + w * 4 + j] = scale * (level - zero);
+                }
+            }
+        } else {
+            for (uint i = 0; i < 16; i++) sa[ar * 32 + ah * 16 + i] = 0.0f;
+        }
+        uint tok = tok0 + bt;
+        for (uint i = 0; i < 8; i++) {
+            uint k = b * 32 + bk + i;
+            float v = tok < n ? x[(ulong)tok * n_in + k] : 0.0f;
+            if (has_col) v *= col[k];
+            sb[(bk + i) * 32 + bt] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < 32; kk += 8) {
+            simdgroup_float8x8 a[2], bm[4];
+            for (uint i = 0; i < 2; i++) simdgroup_load(a[i], sa + (sg * 16 + i * 8) * 32 + kk, 32);
+            for (uint j = 0; j < 4; j++) simdgroup_load(bm[j], sb + kk * 32 + j * 8, 32);
+            for (uint i = 0; i < 2; i++) for (uint j = 0; j < 4; j++) simdgroup_multiply_accumulate(acc[i][j], a[i], bm[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // Through threadgroup memory to the output, skipping rows and inputs past the end.
+    for (uint i = 0; i < 2; i++) for (uint j = 0; j < 4; j++) simdgroup_store(acc[i][j], sa + (sg * 16 + i * 8) * 32 + j * 8, 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint e = t; e < 64 * 32; e += 128) {
+        uint r = e / 32, c = e % 32;
+        if (row0 + r < n_out && tok0 + c < n) y[(ulong)(tok0 + c) * n_out + row0 + r] = sa[e];
+    }
+}
+
 kernel void mv_q8(device const uchar* q [[buffer(0)]], device const uchar* s [[buffer(1)]],
                   device const float* x [[buffer(2)]], device float* y [[buffer(3)]],
                   device const float* col [[buffer(4)]], constant uint* dims [[buffer(5)]],
@@ -291,7 +356,8 @@ const ATTEND_ONE: usize = 6;
 const ADD: usize = 7;
 const SILU_MUL: usize = 8;
 const MV_Q4R: usize = 9;
-const NAMES: [&str; 10] = ["mv_q4", "mv_q8", "mv_f32", "rms", "rope_half", "cache_kv", "attend_one", "add", "silu_mul", "mv_q4r"];
+const MM_Q4: usize = 10;
+const NAMES: [&str; 11] = ["mv_q4", "mv_q8", "mv_f32", "rms", "rope_half", "cache_kv", "attend_one", "add", "silu_mul", "mv_q4r", "mm_q4"];
 
 type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 
@@ -368,6 +434,8 @@ pub(crate) struct Gpu {
     /// Calibration factors and f32 matrices outside any weight file, by address and length.
     copies: HashMap<(usize, usize), Buf>,
     name: String,
+    /// Inputs and outputs of `matmul`, grown as needed and reused.
+    staging: [Option<Buf>; 2],
     /// When the current command buffer was begun, for `DINO_PROFILE`.
     begun: Option<std::time::Instant>,
 }
@@ -421,7 +489,7 @@ fn open() -> Result<Gpu, String> {
         })
         .collect::<Result<Vec<_>, String>>()?;
     let name = device.name().to_string();
-    Ok(Gpu { device, queue, pipes, cmd: None, enc: None, copies: HashMap::new(), name, begun: None })
+    Ok(Gpu { device, queue, pipes, cmd: None, enc: None, copies: HashMap::new(), name, staging: [None, None], begun: None })
 }
 
 pub(super) fn is_available() -> bool {
@@ -434,6 +502,32 @@ pub fn name() -> Option<String> {
 
 fn lock_on(g: &'static Mutex<Gpu>) -> std::sync::MutexGuard<'static, Gpu> {
     g.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Smallest number of input rows worth the GPU: below it the CPU finishes
+/// before the GPU's round trip does.
+const MATMUL_MIN_ROWS: usize = 4;
+
+/// `y = x * W^T` for the `x.len() / n_in` rows of `x` (a chunk of prompt),
+/// on the GPU. Returns false, touching nothing, when the CPU should do it:
+/// weights the GPU kernels do not read yet, or too few rows.
+pub fn matmul(w: Weights, n_in: usize, n_out: usize, x: &[f32], y: &mut [f32]) -> bool {
+    let Some(g) = gpu() else { return false };
+    let n = x.len() / n_in.max(1);
+    if n < MATMUL_MIN_ROWS || x.len() != n * n_in || y.len() != n * n_out || n_in % 32 != 0 {
+        return false;
+    }
+    let Weights::Quant { bits: Bits::Q4, rot: 0, .. } = w else { return false };
+    let start = std::time::Instant::now();
+    let done = lock_on(g).product_now(&w, n_in, n_out, x, y);
+    super::GPU_NANOS[0].fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    match done {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("GPU product failed ({e}); using the CPU for it");
+            false
+        }
+    }
 }
 
 pub(crate) fn lock_decode() -> Result<std::sync::MutexGuard<'static, Gpu>, String> {
@@ -586,6 +680,52 @@ impl Gpu {
             threads,
         )?;
         super::GPU_NANOS[0].fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// One prompt product run to completion on its own command buffer: copy
+    /// `x` in, multiply, copy `y` out. Never called with a token step half
+    /// recorded, since both hold the GPU lock for their whole length.
+    fn product_now(&mut self, w: &Weights, n_in: usize, n_out: usize, x: &[f32], y: &mut [f32]) -> Result<(), String> {
+        let Weights::Quant { q, s, col, .. } = *w else { return Err("not 4-bit".into()) };
+        let n = x.len() / n_in;
+        for (slot, len) in [(0, x.len()), (1, y.len())] {
+            if self.staging[slot].as_ref().is_none_or(|b| b.len() < len) {
+                self.staging[slot] = Some(self.alloc(len)?);
+            }
+        }
+        let (xb, yb) = (self.staging[0].as_ref().unwrap().b.clone(), self.staging[1].as_ref().unwrap().b.clone());
+        self.staging[0].as_mut().unwrap().values_mut()[..x.len()].copy_from_slice(x);
+        let wq = self.locate(q)?.ok_or("weights outside a weight file")?;
+        let ws = self.locate(s)?.ok_or("weights outside a weight file")?;
+        if wq.1 % 16 != 0 || ws.1 % 2 != 0 {
+            return Err("4-bit blocks not 16-byte aligned".into());
+        }
+        let col = col.map(|c| self.copy_of(c)).transpose()?;
+        let dims = [n_in as u32, n_out as u32, col.is_some() as u32, n as u32];
+        let col = col.unwrap_or_else(|| (xb.clone(), 0));
+        let cmd = self.queue.commandBuffer().ok_or("no command buffer")?;
+        let enc = cmd.computeCommandEncoder().ok_or("no compute encoder")?;
+        enc.setComputePipelineState(&self.pipes[MM_Q4]);
+        // SAFETY: the kernel reads these bindings with these types; the
+        // buffers outlive the wait below.
+        unsafe {
+            for (i, (b, off)) in [(&wq.0, wq.1), (&ws.0, ws.1), (&xb, 0), (&yb, 0), (&col.0, col.1)].into_iter().enumerate() {
+                enc.setBuffer_offset_atIndex(Some(b), off as _, i as _);
+            }
+            enc.setBytes_length_atIndex(NonNull::new(dims.as_ptr() as *mut c_void).unwrap(), 16, 5);
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize { width: n_out.div_ceil(64) as _, height: n.div_ceil(32) as _, depth: 1 },
+            MTLSize { width: 128, height: 1, depth: 1 },
+        );
+        enc.endEncoding();
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        if cmd.status() == MTLCommandBufferStatus::Error {
+            return Err(cmd.error().map_or("GPU command failed".into(), |e| e.to_string()));
+        }
+        y.copy_from_slice(&self.staging[1].as_ref().unwrap().values()[..y.len()]);
         Ok(())
     }
 
